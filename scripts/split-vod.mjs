@@ -12,7 +12,7 @@
 // Usage:
 //   node scripts/split-vod.mjs <video.mp4> [--out <dir>] [--min 60] [--max 120]
 //                               [--overlap 2] [--scene 0.3] [--max-clips 90]
-//                               [--dry-run]
+//                               [--fast] [--resume] [--dry-run]
 
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -34,6 +34,8 @@ export function parseArgs(argv) {
     overlap: DEFAULT_OVERLAP,
     scene: DEFAULT_SCENE,
     maxClips: 90,
+    fast: false,
+    resume: false,
     dryRun: false
   };
   for (let index = 0; index < argv.length; index += 1) {
@@ -44,6 +46,8 @@ export function parseArgs(argv) {
     else if (token === "--overlap") args.overlap = Number(argv[++index]);
     else if (token === "--scene") args.scene = Number(argv[++index]);
     else if (token === "--max-clips") args.maxClips = Number(argv[++index]) || 90;
+    else if (token === "--fast") args.fast = true;
+    else if (token === "--resume") args.resume = true;
     else if (token === "--dry-run") args.dryRun = true;
     else if (!token.startsWith("--") && !args.file) args.file = token;
   }
@@ -52,6 +56,11 @@ export function parseArgs(argv) {
   args.overlap = Math.max(0, Math.min(10, Number.isFinite(args.overlap) ? args.overlap : DEFAULT_OVERLAP));
   args.scene = Number.isFinite(args.scene) ? Math.max(0.05, Math.min(0.9, args.scene)) : DEFAULT_SCENE;
   return args;
+}
+
+export function outputExtension(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  return ext === ".webm" || ext === ".mkv" || ext === ".mov" ? ext : ".mp4";
 }
 
 export async function probeDuration(filePath) {
@@ -244,17 +253,18 @@ export function planClips({ duration, scenes = [], peaks = [], keyframes = [], m
 }
 
 async function splitClip(filePath, outputPath, clip) {
-  await run("ffmpeg", [
+  const args = [
     "-y", "-hide_banner", "-loglevel", "error",
     "-ss", String(clip.start),
     "-i", filePath,
     "-t", String(Math.max(0.1, clip.end - clip.start)),
     "-map", "0",
     "-c", "copy",
-    "-avoid_negative_ts", "make_zero",
-    "-movflags", "+faststart",
-    outputPath
-  ]);
+    "-avoid_negative_ts", "make_zero"
+  ];
+  if (outputExtension(outputPath) === ".mp4") args.push("-movflags", "+faststart");
+  args.push(outputPath);
+  await run("ffmpeg", args);
   const { duration } = await probeDuration(outputPath);
   return duration;
 }
@@ -262,20 +272,20 @@ async function splitClip(filePath, outputPath, clip) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (!args.file) {
-    console.error("Usage: node scripts/split-vod.mjs <video.mp4> [--out <dir>] [--min 60] [--max 120] [--overlap 2] [--scene 0.3] [--max-clips 90] [--dry-run]");
+    console.error("Usage: node scripts/split-vod.mjs <video.mp4> [--out <dir>] [--min 60] [--max 120] [--overlap 2] [--scene 0.3] [--max-clips 90] [--fast] [--resume] [--dry-run]");
     process.exit(2);
   }
   const filePath = path.resolve(args.file);
   const base = path.basename(filePath, path.extname(filePath));
   const outputDir = path.resolve(args.out || path.join(path.dirname(filePath), `${base}-split`));
 
-  console.log(`Scanning ${path.basename(filePath)} ...`);
+  console.log(`Scanning ${path.basename(filePath)} ...${args.fast ? " (fast: keyframes + audio)" : ""}`);
   const { duration, hasAudio } = await probeDuration(filePath);
   if (!(duration > 0)) throw new Error("Could not read the video duration.");
-  const scenes = await findSceneCuts(filePath, args.scene);
+  const scenes = args.fast ? [] : await findSceneCuts(filePath, args.scene);
   const peaks = await findAudioPeaks(filePath, hasAudio);
   const keyframes = await findKeyframes(filePath);
-  console.log(`Found ${scenes.length} scene cuts, ${peaks.length} audio peaks, and ${keyframes.length} keyframes across ${duration.toFixed(1)}s.`);
+  console.log(`Found ${scenes.length} scene cuts${args.fast ? " (skipped)" : ""}, ${peaks.length} audio peaks, and ${keyframes.length} keyframes across ${duration.toFixed(1)}s.`);
 
   const clips = planClips({
     duration,
@@ -300,9 +310,19 @@ async function main() {
 
   await mkdir(outputDir, { recursive: true });
   const outputs = [];
+  const ext = outputExtension(filePath);
   for (const clip of clips) {
-    const name = `${base}-part-${String(clip.index).padStart(2, "0")}.mp4`;
+    const name = `${base}-part-${String(clip.index).padStart(2, "0")}${ext}`;
     const outputPath = path.join(outputDir, name);
+    if (args.resume) {
+      const existing = await probeDuration(outputPath).catch(() => ({ duration: 0 }));
+      const existingDuration = Math.round(existing.duration * 10) / 10;
+      if (Math.abs(existingDuration - clip.duration) <= 1.5) {
+        outputs.push({ ...clip, actualDuration: existingDuration, file: outputPath, name, reused: true });
+        console.log(`Reused ${name} (${existingDuration.toFixed(1)}s)`);
+        continue;
+      }
+    }
     const actualDuration = await splitClip(filePath, outputPath, clip);
     outputs.push({ ...clip, actualDuration: Math.round(actualDuration * 10) / 10, file: outputPath, name });
     console.log(`Wrote ${name} (${clip.duration.toFixed(1)}s planned, ${actualDuration.toFixed(1)}s actual, ${clip.cutReason})`);
@@ -319,6 +339,8 @@ async function main() {
       max: args.max,
       overlap: args.overlap,
       sceneThreshold: args.scene,
+      fast: args.fast,
+      resume: args.resume,
       sceneCuts: scenes.length,
       audioPeaks: peaks.length,
       keyframes: keyframes.length

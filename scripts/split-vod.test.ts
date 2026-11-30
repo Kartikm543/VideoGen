@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { chooseCutPoint, keyframeWindow, parseArgs, planClips, snapToKeyframe } from "./split-vod.mjs";
+import { chooseCutPoint, keyframeWindow, outputExtension, parseArgs, planClips, snapToKeyframe } from "./split-vod.mjs";
 
 describe("split-vod planning", () => {
   it("parses and sanitises CLI arguments", () => {
@@ -9,7 +9,25 @@ describe("split-vod planning", () => {
     expect(args.max).toBe(80);
     expect(args.overlap).toBe(3);
     expect(args.scene).toBe(0.5);
+    expect(args.fast).toBe(false);
+    expect(args.resume).toBe(false);
     expect(args.dryRun).toBe(true);
+  });
+
+  it("supports a fast mode that skips the scene scan", () => {
+    expect(parseArgs(["vod.webm", "--fast"]).fast).toBe(true);
+  });
+
+  it("supports resuming a partially completed split", () => {
+    expect(parseArgs(["vod.webm", "--resume"]).resume).toBe(true);
+  });
+
+  it("keeps the source container for stream-copy parts", () => {
+    expect(outputExtension("capture.webm")).toBe(".webm");
+    expect(outputExtension("capture.mkv")).toBe(".mkv");
+    expect(outputExtension("capture.mov")).toBe(".mov");
+    expect(outputExtension("capture.mp4")).toBe(".mp4");
+    expect(outputExtension("capture.m4v")).toBe(".mp4");
   });
 
   it("never lets max fall below min and clamps overlap", () => {
